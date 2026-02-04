@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Pinch-Controlled Robot</title>
+  <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/AR-js-org/AR.js/aframe/build/aframe-ar.min.js"></script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: black;
+      color: white;
+      font-family: sans-serif;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute !important;
+      top: 50% !important;
+      left: 50% !important;
+      transform: translate(-50%, -50%) scaleX(-1) !important; /* mirror */
+      width: 100vw !important;
+      height: 100vh !important;
+      object-fit: contain !important;
+    }
+    #status {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.6);
+      padding: 10px 20px;
+      border-radius: 8px;
+      font-size: 18px;
+      color: white;
+      z-index: 9999; /* Always on top */
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <video id="input_video" autoplay playsinline></video>
+  <canvas id="output_canvas"></canvas>
+  <div id="status">Status: Ready</div>
+
+  <a-scene
+    embedded
+    arjs="sourceType: webcam; debugUIEnabled: false;"
+    vr-mode-ui="enabled: false"
+  >
+    <a-marker type="pattern" url="marker/pattern-ar-marker.patt">
+      <a-entity
+        gltf-model="#myModel"
+        scale="0.5 0.5 0.5"
+        animation-mixer
+      ></a-entity>
+    </a-marker>
+
+    <a-assets>
+      <a-asset-item id="myModel" src="model/Earth/earth.glb"></a-asset-item>
+    </a-assets>
+
+    <a-entity light="type: ambient; intensity: 0.5"></a-entity>
+    <a-entity light="type: directional; intensity: 0.8" position="0.5 0.5 0.5"></a-entity>
+    
+    <a-entity camera></a-entity>
+  </a-scene>
+
+  <!-- MediaPipe Hands -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.min.js"></script>
+
+  <script>
+    const videoElement = document.getElementById('input_video');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const statusDiv = document.getElementById('status');
+
+    const baseURL = `http://192.168.204.138`; // Robot API base
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.8,
+      minTrackingConfidence: 0.8
+    });
+
+    function distance(a, b) {
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      const dz = a.z - b.z;
+      return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    function sendCommand(cmd) {
+      statusDiv.textContent = `Status: ${cmd.replace("move/", "").replace("rotate/", "").toUpperCase()}`;
+      fetch(`${baseURL}/robot/${cmd}`).catch(err => console.error("Command failed:", cmd, err));
+    }
+
+    let pinching = false;
+    let lastDirection = '';
+    let lastX = null, lastY = null;
+    let stillCounter = 0;
+
+    hands.onResults((results) => {
+      canvasElement.width = videoElement.videoWidth;
+      canvasElement.height = videoElement.videoHeight;
+
+      canvasCtx.save();
+      canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+      canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+      if (results.multiHandLandmarks) {
+        for (const landmarks of results.multiHandLandmarks) {
+          drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, { color: '#00FF00', lineWidth: 3 });
+          drawLandmarks(canvasCtx, landmarks, { color: '#FF0000', lineWidth: 2 });
+
+          const thumbTip = landmarks[4];
+          const indexTip = landmarks[8];
+          const wrist = landmarks[0];
+          const middleTip = landmarks[12];
+
+          const handSize = distance(wrist, middleTip);
+          const pinchThreshold = handSize * 0.2;
+
+          const isPinching = distance(thumbTip, indexTip) < pinchThreshold;
+
+          if (isPinching) {
+            const pinchX = ((thumbTip.x + indexTip.x) / 2) * canvasElement.width;
+            const pinchY = ((thumbTip.y + indexTip.y) / 2) * canvasElement.height;
+            canvasCtx.beginPath();
+            canvasCtx.arc(pinchX, pinchY, 10, 0, 2 * Math.PI);
+            canvasCtx.fillStyle = '#0d6efd';
+            canvasCtx.fill();
+
+            if (lastX !== null && lastY !== null) {
+              const dx = thumbTip.x - lastX;
+              const dy = thumbTip.y - lastY;
+              const threshold = 0.015;
+
+              let dir = null;
+              if (Math.abs(dx) < threshold && Math.abs(dy) < threshold) {
+                stillCounter++;
+                if (stillCounter > 5 && lastDirection !== 'stop') {
+                  sendCommand('stop');
+                  lastDirection = 'stop';
+                }
+              } else {
+                stillCounter = 0;
+                const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+
+                if (angle >= -22.5 && angle < 22.5) dir = "move/right";
+                else if (angle >= 22.5 && angle < 67.5) dir = "move/backward-right";
+                else if (angle >= 67.5 && angle < 112.5) dir = "move/backward";
+                else if (angle >= 112.5 && angle < 157.5) dir = "move/backward-left";
+                else if (angle >= 157.5 || angle < -157.5) dir = "move/left";
+                else if (angle >= -157.5 && angle < -112.5) dir = "move/forward-left";
+                else if (angle >= -112.5 && angle < -67.5) dir = "move/forward";
+                else if (angle >= -67.5 && angle < -22.5) dir = "move/forward-right";
+
+                if (dir && dir !== lastDirection) {
+                  sendCommand(dir);
+                  lastDirection = dir;
+                }
+              }
+            }
+
+            lastX = thumbTip.x;
+            lastY = thumbTip.y;
+            pinching = true;
+          } else {
+            if (pinching) {
+              sendCommand('stop');
+              lastDirection = 'stop';
+            }
+            pinching = false;
+            lastX = null;
+            lastY = null;
+            stillCounter = 0;
+          }
+        }
+      }
+
+      canvasCtx.restore();
+    });
+
+    const camera = new Camera(videoElement, {
+      onFrame: async () => {
+        await hands.send({ image: videoElement });
+      },
+      width: 1280,
+      height: 720
+    });
+    camera.start();
+  </script>
+</body>
+</html>
